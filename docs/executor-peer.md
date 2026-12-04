@@ -224,6 +224,23 @@ Private `controlSocket` actions:
 | `peer.revoke` | `{}` | End this process's lease, close, stop reconnect |
 | `peer.close` | `{}` | Close this process's channel without revoking the platform grant |
 
+An executor can opt into receiver diagnostics by provisioning a regular 8200-byte
+`control-evidence.bin` next to the accepting control endpoint. The first eight bytes
+are ASCII `CCMCTRL1`. The receiver updates one of 256 fixed 32-byte slots selected
+by the first UUID byte. Bytes 0–15 hold the request UUID, 16–19 the little-endian
+PID, 20 the stage (1 received, 2 reply written, 3 write failed, 4 channel stopped)
+and 24–31 the little-endian Unix timestamp in milliseconds. Match the full UUID;
+a missing or replaced slot leaves the outcome unknown. Only status and renewal
+requests use the slots. Bare UUIDs and the default CLI `req_<uuid>` IDs use the
+same UUID bytes. The executor owns the directory and limits file writes to
+the forced-command account. These records do not authorize renewal or replay.
+
+The connecting adapter writes a bounded-format `fabric_ssh_end` line to stderr
+after an unexpected SSH attempt ends. A process-wide bounded queue drops new log lines
+when the stderr writer falls behind, so reconnect and shutdown can proceed. It includes the connection generation,
+close reason and local child exit code or Unix signal when available. A local
+teardown may have stopped the child before its status was collected.
+
 A closing process can exit before the final control ACK is received. Confirm
 process exit and endpoint cleanup through the supervisor. `peer.close` on an
 accepting process permits the source to reconnect using a still-valid grant.

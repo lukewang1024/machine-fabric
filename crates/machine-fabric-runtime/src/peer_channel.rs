@@ -198,7 +198,10 @@ pub fn run_peer_channel(config: PeerChannelConfig, connect: bool) -> Result<()> 
         ssh.validate()?;
     }
     let requests = ControlledRpcServer::bind(&config.request_socket)?;
-    let controls = ControlledRpcServer::bind(&config.control_socket)?;
+    let mut controls = ControlledRpcServer::bind(&config.control_socket)?;
+    if !connect {
+        controls.observe_control(&config.control_socket.with_file_name("control-evidence.bin"));
+    }
     let maximum_frame = config.limits.max_frame_bytes;
     let maximum_clients = config.limits.max_outbound_requests;
     let handler_socket = config.handler_socket;

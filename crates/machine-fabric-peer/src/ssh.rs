@@ -4,12 +4,33 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
+
+// All peers share one bounded sink. A supervisor may stop draining stderr, even
+// during shutdown, so the reconnect worker must never wait for a log write.
+fn log_ssh_end(line: String) {
+    static SINK: OnceLock<Option<mpsc::SyncSender<String>>> = OnceLock::new();
+    if let Some(sink) = SINK.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<String>(32);
+        thread::Builder::new()
+            .name("fabric-ssh-log".into())
+            .spawn(move || {
+                for line in rx {
+                    let _ = writeln!(std::io::stderr(), "{line}");
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    }) {
+        let _ = sink.try_send(line);
+    }
+}
 
 /// Private executor configuration, never an Agent-facing connection descriptor.
 /// `remote_command` is the administrator-provisioned forced peer entrypoint,
@@ -254,6 +275,7 @@ impl ManagedSshPeer {
                 }
                 let started = Instant::now();
                 let mut last_close = CloseReason::Disconnected;
+                let mut ssh_status = None;
                 if let Ok((transport, child)) = endpoint.open() {
                     match PeerConnection::start(
                         transport,
@@ -278,7 +300,7 @@ impl ManagedSshPeer {
                             last_close = peer.wait_closed();
                             // Close happens before reaping, so a blocked SSH read is interrupted.
                             peer.close();
-                            let _ = child.lock().expect("SSH child").wait();
+                            ssh_status = child.lock().expect("SSH child").wait().ok();
                             if !peer.wait_drained(policy.drain_timeout) {
                                 last_close = CloseReason::DrainIncomplete;
                                 worker.stop.store(true, Ordering::Release);
@@ -287,9 +309,35 @@ impl ManagedSshPeer {
                         Err(_) => {
                             let mut child = child.lock().expect("SSH child");
                             let _ = child.kill();
-                            let _ = child.wait();
+                            ssh_status = child.wait().ok();
                         }
                     }
+                }
+                if last_close == CloseReason::DrainIncomplete
+                    || (!worker.stop.load(Ordering::Acquire) && lease.ended().is_none())
+                {
+                    let at = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default();
+                    // Reaping may follow local teardown; this is the local SSH status.
+                    let code = ssh_status.as_ref().and_then(|s| s.code());
+                    #[cfg(unix)]
+                    let signal = ssh_status
+                        .as_ref()
+                        .and_then(std::os::unix::process::ExitStatusExt::signal);
+                    #[cfg(not(unix))]
+                    let signal: Option<i32> = None;
+                    let field =
+                        |n: Option<i32>| n.map_or_else(|| "unknown".into(), |n| n.to_string());
+                    let generation = worker.state.lock().expect("managed peer").status.generation;
+                    log_ssh_end(format!(
+                        "fabric_ssh_end at_ms={} generation={} reason={:?} exit_code={} exit_signal={}",
+                        at.as_millis(),
+                        generation,
+                        last_close,
+                        field(code),
+                        field(signal)
+                    ));
                 }
                 {
                     let mut state = worker.state.lock().expect("managed peer");

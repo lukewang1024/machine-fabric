@@ -502,6 +502,7 @@ mod controlled_ownership_tests {
 /// legacy permanent listener it never overwrites an existing endpoint.
 pub(crate) struct ControlledRpcServer {
     listener: Listener,
+    control_evidence: Option<Arc<fs::File>>,
     #[cfg(unix)]
     _ownership: SocketOwnership,
 }
@@ -527,7 +528,9 @@ impl ControlledRpcServer {
             .name(name)
             .try_overwrite(legacy)
             .reclaim_name(false)
-            .nonblocking(ListenerNonblockingMode::Accept);
+            // A Windows pipe is created in this mode. Accept-only would switch the
+            // connected pipe back to blocking and race a disconnect before setup.
+            .nonblocking(ListenerNonblockingMode::Both);
         #[cfg(windows)]
         let options = if legacy {
             windows_pipe_permissions(options)?
@@ -544,11 +547,42 @@ impl ControlledRpcServer {
         let ownership = ownership.bound()?;
         let server = Self {
             listener,
+            control_evidence: None,
             #[cfg(unix)]
             _ownership: ownership,
         };
         set_owner_only_permissions(path)?;
         Ok(server)
+    }
+
+    // The executor creates this optional, fixed-size file in its protected lease directory.
+    // A missing file keeps older executors compatible. Evidence never authorizes an action.
+    pub(crate) fn observe_control(&mut self, path: &Path) {
+        use std::io::Read;
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true);
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+        );
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        );
+        let Ok(mut file) = options.open(path) else {
+            return;
+        };
+        let Ok(meta) = file.metadata() else { return };
+        let mut header = [0; 8];
+        if meta.is_file()
+            && meta.len() == 8200
+            && file.read_exact(&mut header).is_ok()
+            && &header == b"CCMCTRL1"
+        {
+            self.control_evidence = Some(Arc::new(file));
+        }
     }
 
     pub(crate) fn serve(
@@ -568,9 +602,9 @@ impl ControlledRpcServer {
                         drop(stream);
                         continue;
                     }
-                    stream.set_nonblocking(true)?;
                     active.fetch_add(1, Ordering::AcqRel);
                     let active = active.clone();
+                    let evidence = self.control_evidence.clone();
                     let handler = handler.clone();
                     let stopped = stopped.clone();
                     thread::spawn(move || {
@@ -584,7 +618,21 @@ impl ControlledRpcServer {
                                     &*stopped,
                                 )?;
                                 let request: Request = serde_json::from_slice(&bytes)?;
+                                let trace = evidence.as_deref().and_then(|file| {
+                                    if request.action != "peer.status"
+                                        && request.action != "peer.renew"
+                                    {
+                                        return None;
+                                    }
+                                    let raw = request
+                                        .request_id
+                                        .strip_prefix("req_")
+                                        .unwrap_or(&request.request_id);
+                                    uuid::Uuid::parse_str(raw).ok().map(|id| (file, id))
+                                });
+                                write_control_evidence(trace, ControlStage::Received);
                                 if stopped() {
+                                    write_control_evidence(trace, ControlStage::ChannelStopped);
                                     return Ok(());
                                 }
                                 let response = handler(request);
@@ -599,12 +647,21 @@ impl ControlledRpcServer {
                                     ))?;
                                 }
                                 bytes.push(b'\n');
-                                write_controlled(
+                                let result = write_controlled(
                                     &mut stream,
                                     &bytes,
                                     Instant::now() + Duration::from_secs(30),
                                     &*stopped,
-                                )
+                                );
+                                write_control_evidence(
+                                    trace,
+                                    if result.is_ok() {
+                                        ControlStage::ReplyWritten
+                                    } else {
+                                        ControlStage::WriteFailed
+                                    },
+                                );
+                                result
                             },
                         ));
                         active.fetch_sub(1, Ordering::AcqRel);
@@ -618,6 +675,33 @@ impl ControlledRpcServer {
         }
         Ok(())
     }
+}
+
+#[repr(u8)]
+enum ControlStage {
+    Received = 1,
+    ReplyWritten = 2,
+    WriteFailed = 3,
+    ChannelStopped = 4,
+}
+
+// Each UUID selects one of 256 slots. Readers must compare the full UUID before using
+// a slot. Fixed offsets bound storage and avoid replacing files on a live Windows lease.
+fn write_control_evidence(trace: Option<(&fs::File, uuid::Uuid)>, stage: ControlStage) {
+    let Some((file, id)) = trace else { return };
+    let mut record = [0u8; 32];
+    record[..16].copy_from_slice(id.as_bytes());
+    record[16..20].copy_from_slice(&std::process::id().to_le_bytes());
+    record[20] = stage as u8;
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    record[24..].copy_from_slice(&(time.as_millis() as u64).to_le_bytes());
+    let offset = 8 + u64::from(id.as_bytes()[0]) * 32;
+    #[cfg(unix)]
+    let _ = std::os::unix::fs::FileExt::write_at(file, &record, offset);
+    #[cfg(windows)]
+    let _ = std::os::windows::fs::FileExt::seek_write(file, &record, offset);
 }
 
 fn check_io(deadline: Instant, stopped: &dyn Fn() -> bool) -> Result<()> {
@@ -812,5 +896,126 @@ mod controlled_tests {
         assert!(started.elapsed() < Duration::from_secs(1));
         stop.store(true, Ordering::Release);
         thread.join().unwrap().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod control_evidence_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn abandoning_a_partial_request_does_not_close_the_listener() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("control");
+        let server = ControlledRpcServer::bind(&path).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let stop = done.clone();
+        let worker = thread::spawn(move || {
+            server.serve(
+                |r| Response::success(r.request_id, serde_json::Value::Null),
+                move || stop.load(Ordering::Acquire),
+                2048,
+                2,
+            )
+        });
+        let mapped = ipc_path(&path);
+        let name = mapped.as_os_str().to_fs_name::<GenericFilePath>().unwrap();
+        let mut abandoned = Stream::connect(name).unwrap();
+        abandoned.write_all(b"{").unwrap();
+        drop(abandoned);
+        let reply = call_unix_controlled(
+            &path,
+            &Request::new("peer.status", serde_json::Value::Null),
+            2048,
+            Duration::from_secs(2),
+            &|| false,
+        )
+        .unwrap();
+        done.store(true, Ordering::Release);
+        worker.join().unwrap().unwrap();
+        assert!(reply.ok);
+    }
+
+    #[test]
+    fn default_control_request_ids_are_recorded_after_reply() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("control");
+        let evidence = root.path().join("control-evidence.bin");
+        let mut bytes = vec![0; 8200];
+        bytes[..8].copy_from_slice(b"CCMCTRL1");
+        fs::write(&evidence, bytes).unwrap();
+        let mut server = ControlledRpcServer::bind(&path).unwrap();
+        server.observe_control(&evidence);
+        let done = Arc::new(AtomicBool::new(false));
+        let stopping = done.clone();
+        let worker = thread::spawn(move || {
+            server.serve(
+                |r| Response::success(r.request_id, serde_json::Value::Null),
+                move || stopping.load(Ordering::Acquire),
+                2048,
+                2,
+            )
+        });
+        for action in ["peer.status", "peer.renew"] {
+            let request = Request::new(action, serde_json::Value::Null);
+            let id =
+                uuid::Uuid::parse_str(request.request_id.strip_prefix("req_").unwrap()).unwrap();
+            let response =
+                call_unix_controlled(&path, &request, 2048, Duration::from_secs(2), &|| false)
+                    .unwrap();
+            assert_eq!(response.request_id, request.request_id);
+            let offset = 8 + usize::from(id.as_bytes()[0]) * 32;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let bytes = fs::read(&evidence).unwrap();
+                if &bytes[offset..offset + 16] == id.as_bytes() && bytes[offset + 20] == 2 {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "missing reply evidence for {action}"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        done.store(true, Ordering::Release);
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn capture_request_when_channel_closes_between_receive_and_reply() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("control");
+        let evidence = root.path().join("control-evidence.bin");
+        let mut bytes = vec![0u8; 8200];
+        bytes[..8].copy_from_slice(b"CCMCTRL1");
+        fs::write(&evidence, bytes).unwrap();
+        let mut server = ControlledRpcServer::bind(&path).unwrap();
+        server.observe_control(&evidence);
+        let done = Arc::new(AtomicBool::new(false));
+        let stopping = done.clone();
+        let worker = thread::spawn(move || {
+            server.serve(
+                move |r| {
+                    done.store(true, Ordering::Release);
+                    Response::success(r.request_id, serde_json::Value::Null)
+                },
+                move || stopping.load(Ordering::Acquire),
+                2048,
+                2,
+            )
+        });
+        let mut request = Request::new("peer.status", serde_json::Value::Null);
+        let id = uuid::Uuid::new_v4();
+        request.request_id = id.to_string();
+        assert!(
+            call_unix_controlled(&path, &request, 2048, Duration::from_secs(2), &|| false).is_err()
+        );
+        worker.join().unwrap().unwrap();
+        let bytes = fs::read(evidence).unwrap();
+        let offset = 8 + usize::from(id.as_bytes()[0]) * 32;
+        assert_eq!(&bytes[offset..offset + 16], id.as_bytes());
+        assert_eq!(bytes[offset + 20], 3);
     }
 }

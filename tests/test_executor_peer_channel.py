@@ -10,6 +10,7 @@ transport acceptance, not evidence of a native Windows desktop/CU deployment.
 import getpass
 import json
 import os
+import re
 from pathlib import Path
 import shlex
 import shutil
@@ -211,21 +212,25 @@ class ExecutorPeerChannelTests(unittest.TestCase):
         path.write_text(json.dumps(value))
         path.chmod(0o600)
 
-    def spawn(self, args, name):
+    def spawn(self, args, name, stderr=None):
         log = (self.root / (name + ".log")).open("wb")
         self.logs.append(log)
         process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                   stderr=log, env=self.env)
+                                   stderr=log if stderr is None else stderr, env=self.env)
         self.processes.append(process)
         return process
 
-    def start_client(self):
+    def start_client(self, stderr=None):
         self.write_private("a.json", self.client_config)
         self.client = self.spawn([self.binary, "peer", "channel-connect", "--config",
-                                  str(self.root / "a.json")], "client")
+                                  str(self.root / "a.json")], "client", stderr)
 
-    def ready(self):
-        return until(lambda: rpc(self.root / "a-control", "peer.status")["result"]["channel"]["state"] == "ready")
+    def ready(self, after_generation=0):
+        def ready_channel():
+            channel = rpc(self.root / "a-control", "peer.status")["result"]["channel"]
+            if channel["state"] == "ready" and channel["generation"] > after_generation:
+                return channel
+        return until(ready_channel)
 
     def call(self, node, action, params=None):
         response = rpc(self.root / (node + "-requests"), "peer.call",
@@ -300,8 +305,7 @@ class ExecutorPeerChannelTests(unittest.TestCase):
 
     def test_reconnect_does_not_replay_ambiguous_tool(self):
         self.start_client()
-        self.ready()
-        before = rpc(self.root / "a-control", "peer.status")["result"]["channel"]["generation"]
+        before = self.ready()["generation"]
         outcome = []
         caller = threading.Thread(target=lambda: outcome.append(self.call("a", "hold")))
         caller.start()
@@ -315,13 +319,36 @@ class ExecutorPeerChannelTests(unittest.TestCase):
         caller.join(5)
         self.assertFalse(caller.is_alive())
         self.assertEqual(outcome[0]["error"]["code"], "PEER_OUTCOME_UNKNOWN")
-        def reconnected():
-            status = rpc(self.root / "a-control", "peer.status")["result"]["channel"]
-            return status["state"] == "ready" and status["generation"] > before
-        until(reconnected)
+        self.ready(after_generation=before)
+        end_line = re.compile(r"fabric_ssh_end at_ms=\d+ generation=\d+ reason=\w+ exit_code=(?:unknown|-?\d+) exit_signal=(?:unknown|\d+)")
+        until(lambda: end_line.search((self.root / "client.log").read_text()))
         self.assertEqual(len(self.tools[1].calls), 1)
         self.assertTrue(self.call("a", "echo")["ok"])
         self.assertEqual(len(self.tools[1].calls), 2)
+
+    def test_reconnect_and_revoke_with_stalled_log_reader(self):
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb"), os.fdopen(writer, "wb", buffering=0):
+            os.set_blocking(writer, False)
+            for chunk in (b"x" * 4096, b"x"):
+                try:
+                    while True:
+                        os.write(writer, chunk)
+                except BlockingIOError:
+                    pass
+            os.set_blocking(writer, True)
+            self.start_client(stderr=writer)
+            before = self.ready()["generation"]
+            try:
+                rpc(self.root / "b-control", "peer.close")
+            except EOFError:
+                pass
+            self.ready(after_generation=before)
+            try:
+                rpc(self.root / "a-control", "peer.revoke")
+            except EOFError:
+                pass
+            self.assertEqual(self.client.wait(5), 0)
 
     def test_bilateral_renewal_extends_active_channel_then_expires(self):
         initial_expiry = int(time.time() * 1000) + 2500
