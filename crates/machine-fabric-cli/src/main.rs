@@ -123,6 +123,13 @@ enum ClipboardCommand {
 
 #[derive(Debug, Subcommand)]
 enum ControllerCommand {
+    #[cfg(feature = "sqlite-local")]
+    ServeSqlite {
+        #[arg(long)]
+        database: PathBuf,
+        #[arg(long)]
+        id: String,
+    },
     Serve {
         #[arg(long)]
         state: Option<PathBuf>,
@@ -378,6 +385,14 @@ fn run_cli() -> Result<()> {
                 cli.socket.unwrap_or_else(default_controller_socket),
                 &Request::new(action, params),
             )?)
+        }
+        #[cfg(feature = "sqlite-local")]
+        Command::Controller {
+            command: ControllerCommand::ServeSqlite { database, id },
+        } => {
+            let controller = Controller::open_local(&database, id)?;
+            RpcServer::new(cli.socket.unwrap_or_else(default_controller_socket))
+                .serve(move |request| controller.handle(request))
         }
         Command::Controller {
             command: ControllerCommand::Serve { state, id },
@@ -826,6 +841,19 @@ fn print_logs(
     tail: usize,
 ) -> Result<()> {
     let task_correlation = task_id.and_then(|task_id| {
+        #[cfg(feature = "sqlite-local")]
+        if state_home().join("controller.json").is_dir() {
+            let response = call_unix(
+                default_controller_socket(),
+                &Request::new("task.get", serde_json::json!({"taskId":task_id})),
+            )
+            .ok()?;
+            return response
+                .result?
+                .get("correlationId")?
+                .as_str()
+                .map(str::to_owned);
+        }
         let state = std::fs::read_to_string(state_home().join("controller.json")).ok()?;
         let state: Value = serde_json::from_str(&state).ok()?;
         state

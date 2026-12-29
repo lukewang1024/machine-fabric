@@ -17,6 +17,22 @@ pub enum TaskError {
 pub struct TaskTable {
     tasks: BTreeMap<String, Task>,
     idempotency: BTreeMap<String, String>,
+    #[cfg(feature = "tracked-state")]
+    dirty: BTreeMap<String, u64>,
+    #[cfg(feature = "tracked-state")]
+    removed: BTreeMap<String, Task>,
+    #[cfg(feature = "tracked-state")]
+    dirty_epoch: u64,
+}
+
+/// Staged task change. Removed records retain their complete history.
+#[cfg(feature = "tracked-state")]
+#[derive(Debug, Clone)]
+pub struct PendingTaskChange {
+    pub id: String,
+    pub epoch: u64,
+    pub task: Option<Task>,
+    pub removed: Option<Task>,
 }
 
 impl TaskTable {
@@ -35,6 +51,83 @@ impl TaskTable {
             table.tasks.insert(task.id.clone(), task);
         }
         table
+    }
+
+    /// Merge transferred tasks without discarding resident history; validate the
+    /// entire batch before mutation so identity collisions fail closed.
+    #[cfg(feature = "tracked-state")]
+    pub fn merge_imported(&mut self, incoming: Vec<Task>) -> Result<(), &'static str> {
+        self.validate_imported(&incoming)?;
+        for task in incoming {
+            let id = task.id.clone();
+            if let Some(old) = self.tasks.get(&id) {
+                let old_key = scoped_idempotency_key(
+                    &old.workspace_session_id,
+                    &old.executor_id,
+                    &old.capability,
+                    &old.idempotency_key,
+                );
+                if self.idempotency.get(&old_key) == Some(&id) {
+                    self.idempotency.remove(&old_key);
+                }
+            }
+            let key = scoped_idempotency_key(
+                &task.workspace_session_id,
+                &task.executor_id,
+                &task.capability,
+                &task.idempotency_key,
+            );
+            self.idempotency.insert(key, id.clone());
+            self.tasks.insert(id.clone(), task);
+            self.mark_dirty(&id);
+        }
+        Ok(())
+    }
+
+    /// Validate the whole handoff batch without changing resident tasks.
+    #[cfg(feature = "tracked-state")]
+    pub fn validate_imported(&self, incoming: &[Task]) -> Result<(), &'static str> {
+        let mut ids = std::collections::HashSet::new();
+        let mut keys = std::collections::HashSet::new();
+        for task in incoming {
+            let key = scoped_idempotency_key(
+                &task.workspace_session_id,
+                &task.executor_id,
+                &task.capability,
+                &task.idempotency_key,
+            );
+            if !ids.insert(task.id.clone()) || !keys.insert(key.clone()) {
+                return Err("duplicate imported task identity");
+            }
+            if self.idempotency.get(&key).is_some_and(|id| id != &task.id) {
+                return Err("imported idempotency collision");
+            }
+            if let Some(old) = self.tasks.get(&task.id) {
+                Self::validate_replacement(old, task)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reject changed identities, older revisions, or lost task events.
+    #[cfg(feature = "tracked-state")]
+    pub fn validate_replacement(old: &Task, task: &Task) -> Result<(), &'static str> {
+        if old.id != task.id
+            || old.workspace_session_id != task.workspace_session_id
+            || old.executor_id != task.executor_id
+            || old.capability != task.capability
+            || old.idempotency_key != task.idempotency_key
+            || old.created_at != task.created_at
+        {
+            return Err("imported task identity changed");
+        }
+        if task.revision < old.revision
+            || (task.revision == old.revision && task != old)
+            || !task.events.starts_with(&old.events)
+        {
+            return Err("imported task revision or history regressed");
+        }
+        Ok(())
     }
 
     pub fn submit(
@@ -104,6 +197,8 @@ impl TaskTable {
         Self::push_event(&mut task, "task.queued", Value::Null);
         self.idempotency.insert(scoped_key, task.id.clone());
         self.tasks.insert(task.id.clone(), task.clone());
+        #[cfg(feature = "tracked-state")]
+        self.mark_dirty(&task.id);
         (task, false)
     }
 
@@ -145,7 +240,10 @@ impl TaskTable {
             serde_json::to_value(&task.state).unwrap().as_str().unwrap()
         );
         Self::push_event(task, &event_type, Value::Null);
-        Ok(task.clone())
+        let result = task.clone();
+        #[cfg(feature = "tracked-state")]
+        self.mark_dirty(id);
+        Ok(result)
     }
 
     pub fn get(&self, id: &str) -> Option<&Task> {
@@ -170,7 +268,10 @@ impl TaskTable {
         task.error = None;
         task.updated_at = now_ms();
         Self::push_event(task, "task.retried", Value::Null);
-        Ok(task.clone())
+        let result = task.clone();
+        #[cfg(feature = "tracked-state")]
+        self.mark_dirty(id);
+        Ok(result)
     }
 
     /// Restore validated persisted input before a failed task becomes executable again.
@@ -216,6 +317,8 @@ impl TaskTable {
         }
         task.input = marker;
         task.input_ref = Some(reference);
+        #[cfg(feature = "tracked-state")]
+        self.mark_dirty(id);
         true
     }
 
@@ -234,6 +337,8 @@ impl TaskTable {
         }
         task.output = Some(marker);
         task.output_ref = Some(reference);
+        #[cfg(feature = "tracked-state")]
+        self.mark_dirty(id);
         true
     }
 
@@ -253,6 +358,11 @@ impl TaskTable {
                     &task.capability,
                     &task.idempotency_key,
                 ));
+                #[cfg(feature = "tracked-state")]
+                {
+                    self.removed.insert(id.clone(), task.clone());
+                    self.mark_dirty(&id);
+                }
                 removed.push(task);
             }
         }
@@ -278,7 +388,52 @@ impl TaskTable {
             Self::push_event(task, "task.outcome-unknown", Value::Null);
             recovered.push(task.clone());
         }
+        #[cfg(feature = "tracked-state")]
+        for task in &recovered {
+            self.mark_dirty(&task.id);
+        }
         recovered
+    }
+
+    /// Capture changes under the caller's TaskTable lock; no changes are acknowledged here.
+    #[cfg(feature = "tracked-state")]
+    pub fn pending_changes(&self) -> Vec<PendingTaskChange> {
+        self.dirty
+            .iter()
+            .map(|(id, epoch)| PendingTaskChange {
+                id: id.clone(),
+                epoch: *epoch,
+                task: self.tasks.get(id).cloned(),
+                removed: self.removed.get(id).cloned(),
+            })
+            .collect()
+    }
+
+    /// Only call after the exact captured changes have durably committed.
+    #[cfg(feature = "tracked-state")]
+    pub fn acknowledge_changes(&mut self, changes: &[PendingTaskChange]) {
+        for change in changes {
+            if self.dirty.get(&change.id) == Some(&change.epoch) {
+                self.dirty.remove(&change.id);
+                self.removed.remove(&change.id);
+            }
+        }
+    }
+
+    /// Full snapshots do not need an incremental change journal.
+    #[cfg(feature = "tracked-state")]
+    pub fn clear_journal(&mut self) {
+        self.dirty.clear();
+        self.removed.clear();
+    }
+
+    #[cfg(feature = "tracked-state")]
+    fn mark_dirty(&mut self, id: &str) {
+        self.dirty_epoch = self
+            .dirty_epoch
+            .checked_add(1)
+            .expect("task dirty epoch exhausted");
+        self.dirty.insert(id.to_owned(), self.dirty_epoch);
     }
 
     fn push_event(task: &mut Task, event_type: &str, details: Value) {
@@ -303,6 +458,118 @@ fn scoped_idempotency_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "tracked-state")]
+    #[test]
+    fn pending_task_changes_survive_inflight_commits_and_preserve_pruned_records() {
+        let mut table = TaskTable::default();
+        let (task, reused) = table.submit("s", "e", "c", Value::Null, "k");
+        assert!(!reused);
+        let first = table.pending_changes();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].task.as_ref().unwrap().revision, 1);
+        let (_, reused) = table.submit("s", "e", "c", Value::Null, "k");
+        assert!(reused);
+        assert_eq!(table.pending_changes()[0].epoch, first[0].epoch);
+        assert!(
+            table
+                .transition(&task.id, TaskState::Succeeded, None, None)
+                .is_err()
+        );
+        assert_eq!(table.pending_changes()[0].epoch, first[0].epoch);
+        table
+            .transition(&task.id, TaskState::Running, None, None)
+            .unwrap();
+        table.acknowledge_changes(&first);
+        let current = table.pending_changes();
+        assert_eq!(current.len(), 1);
+        assert!(current[0].epoch > first[0].epoch);
+        assert_eq!(current[0].task.as_ref().unwrap().state, TaskState::Running);
+        table
+            .transition(
+                &task.id,
+                TaskState::Succeeded,
+                Some(Value::Bool(true)),
+                None,
+            )
+            .unwrap();
+        let before_prune = table.pending_changes();
+        let removed = table.prune_terminal_before(u64::MAX);
+        assert_eq!(removed.len(), 1);
+        table.acknowledge_changes(&before_prune);
+        let pending = table.pending_changes();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].task.is_none());
+        assert_eq!(pending[0].removed.as_ref().unwrap().id, task.id);
+        assert_eq!(
+            pending[0].removed.as_ref().unwrap().output,
+            Some(Value::Bool(true))
+        );
+        table.acknowledge_changes(&pending);
+        assert!(table.pending_changes().is_empty());
+    }
+
+    #[cfg(feature = "tracked-state")]
+    #[test]
+    fn imported_tasks_merge_and_collisions_do_not_mutate_existing_table() {
+        let mut local = TaskTable::default();
+        let (existing, _) = local.submit("s", "e", "c", Value::Null, "key");
+        local.acknowledge_changes(&local.pending_changes());
+        let mut remote = TaskTable::default();
+        let (incoming, _) = remote.submit("other", "e", "c", Value::Bool(true), "key");
+        let (_, _) = remote.submit("s", "e", "c", Value::Null, "key");
+        assert!(local.merge_imported(remote.snapshot()).is_err());
+        assert!(local.get(&existing.id).is_some());
+        assert!(local.get(&incoming.id).is_none());
+        assert!(local.pending_changes().is_empty());
+        local.merge_imported(vec![incoming.clone()]).unwrap();
+        assert!(local.get(&existing.id).is_some());
+        assert!(local.get(&incoming.id).is_some());
+        assert_eq!(local.pending_changes().len(), 1);
+        assert!(local.submit("other", "e", "c", Value::Null, "key").1);
+    }
+
+    #[cfg(feature = "tracked-state")]
+    #[test]
+    fn import_rejects_stale_or_reidentified_tasks_and_whole_batch_is_unchanged() {
+        let mut local = TaskTable::default();
+        let (stale, _) = local.submit("s", "e", "c", Value::Null, "key");
+        let latest = local
+            .transition(&stale.id, TaskState::Running, None, None)
+            .unwrap();
+        local.acknowledge_changes(&local.pending_changes());
+        let mut foreign = latest.clone();
+        foreign.executor_id = "different".into();
+        assert!(local.merge_imported(vec![foreign]).is_err());
+        assert!(local.merge_imported(vec![stale]).is_err());
+        let mut altered = latest.clone();
+        altered.input = Value::Bool(true);
+        assert!(local.merge_imported(vec![altered]).is_err());
+        assert!(
+            local
+                .merge_imported(vec![latest.clone(), latest.clone()])
+                .is_err()
+        );
+        assert_eq!(local.get(&latest.id), Some(&latest));
+        assert!(local.pending_changes().is_empty());
+    }
+
+    #[cfg(feature = "tracked-state")]
+    #[test]
+    fn restored_tasks_start_clean_and_orphan_recovery_is_tracked() {
+        let mut source = TaskTable::default();
+        let (task, _) = source.submit("s", "e", "c", Value::Null, "k");
+        let mut restored = TaskTable::from_tasks(source.snapshot());
+        assert!(restored.pending_changes().is_empty());
+        assert_eq!(restored.recover_orphans().len(), 1);
+        let pending = restored.pending_changes();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, task.id);
+        assert_eq!(
+            pending[0].task.as_ref().unwrap().state,
+            TaskState::OutcomeUnknown
+        );
+    }
 
     #[test]
     fn submission_is_idempotent_and_transitions_are_checked() {

@@ -20,6 +20,20 @@ pub enum LeaseError {
 pub struct LeaseTable {
     leases: BTreeMap<String, Lease>,
     fences: BTreeMap<String, u64>,
+    #[cfg(feature = "tracked-state")]
+    dirty: BTreeMap<String, u64>,
+    #[cfg(feature = "tracked-state")]
+    dirty_epoch: u64,
+}
+
+/// Captured lease change for a single resource.
+#[cfg(feature = "tracked-state")]
+#[derive(Debug, Clone)]
+pub struct PendingLeaseChange {
+    pub resource: String,
+    pub epoch: u64,
+    pub lease: Option<Lease>,
+    pub fence: Option<u64>,
 }
 
 impl LeaseTable {
@@ -73,7 +87,9 @@ impl LeaseTable {
             expires_at: now.saturating_add(ttl_ms),
             handoff_to: None,
         };
-        self.leases.insert(resource, lease.clone());
+        self.leases.insert(resource.clone(), lease.clone());
+        #[cfg(feature = "tracked-state")]
+        self.mark_dirty(&resource);
         Ok(lease)
     }
 
@@ -104,7 +120,10 @@ impl LeaseTable {
         let lease = self.leases.get_mut(resource).expect("validated lease");
         lease.updated_at = now;
         lease.expires_at = now.saturating_add(ttl_ms);
-        Ok(lease.clone())
+        let result = lease.clone();
+        #[cfg(feature = "tracked-state")]
+        self.mark_dirty(resource);
+        Ok(result)
     }
 
     pub fn handoff(
@@ -118,7 +137,10 @@ impl LeaseTable {
         let lease = self.leases.get_mut(resource).expect("validated lease");
         lease.handoff_to = Some(target.into());
         lease.updated_at = now_ms();
-        Ok(lease.clone())
+        let result = lease.clone();
+        #[cfg(feature = "tracked-state")]
+        self.mark_dirty(resource);
+        Ok(result)
     }
 
     pub fn take_handoff(
@@ -141,7 +163,10 @@ impl LeaseTable {
         lease.updated_at = now;
         lease.expires_at = now.saturating_add(ttl_ms);
         lease.handoff_to = None;
-        Ok(lease.clone())
+        let result = lease.clone();
+        #[cfg(feature = "tracked-state")]
+        self.mark_dirty(resource);
+        Ok(result)
     }
 
     pub fn release(
@@ -151,7 +176,10 @@ impl LeaseTable {
         token: &str,
     ) -> Result<Lease, LeaseError> {
         self.validate(resource, owner, token)?;
-        self.leases.remove(resource).ok_or(LeaseError::NotFound)
+        let removed = self.leases.remove(resource).ok_or(LeaseError::NotFound)?;
+        #[cfg(feature = "tracked-state")]
+        self.mark_dirty(resource);
+        Ok(removed)
     }
 
     pub fn snapshot(&self) -> Vec<Lease> {
@@ -170,16 +198,116 @@ impl LeaseTable {
             .filter(|lease| lease.expires_at <= now)
             .map(|lease| lease.resource.clone())
             .collect();
-        resources
+        let removed: Vec<Lease> = resources
             .into_iter()
             .filter_map(|resource| self.leases.remove(&resource))
-            .collect()
+            .collect();
+        #[cfg(feature = "tracked-state")]
+        for lease in &removed {
+            self.mark_dirty(&lease.resource);
+        }
+        removed
+    }
+
+    /// Capture active leases and dirty fences under the same caller-held lock.
+    #[cfg(feature = "tracked-state")]
+    pub fn pending_state(&self) -> (Vec<Lease>, Vec<PendingLeaseChange>) {
+        let changes = self
+            .dirty
+            .iter()
+            .map(|(resource, epoch)| PendingLeaseChange {
+                resource: resource.clone(),
+                epoch: *epoch,
+                lease: self.leases.get(resource).cloned(),
+                fence: self.fences.get(resource).copied(),
+            })
+            .collect();
+        (self.snapshot(), changes)
+    }
+
+    /// Only call after the captured state was durably committed.
+    #[cfg(feature = "tracked-state")]
+    pub fn acknowledge_changes(&mut self, changes: &[PendingLeaseChange]) {
+        for change in changes {
+            if self.dirty.get(&change.resource) == Some(&change.epoch) {
+                self.dirty.remove(&change.resource);
+            }
+        }
+    }
+
+    /// Full snapshots do not need an incremental change journal.
+    #[cfg(feature = "tracked-state")]
+    pub fn clear_journal(&mut self) {
+        self.dirty.clear();
+    }
+
+    #[cfg(feature = "tracked-state")]
+    fn mark_dirty(&mut self, resource: &str) {
+        self.dirty_epoch = self
+            .dirty_epoch
+            .checked_add(1)
+            .expect("lease dirty epoch exhausted");
+        self.dirty.insert(resource.to_owned(), self.dirty_epoch);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "tracked-state")]
+    #[test]
+    fn captured_lease_changes_preserve_newer_updates_and_release_fence() {
+        let mut leases = LeaseTable::default();
+        let first = leases
+            .acquire(LeaseKind::Driver, "workspace:s", "owner", 60_000)
+            .unwrap();
+        let (active, captured) = leases.pending_state();
+        assert_eq!(active.len(), 1);
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].fence, Some(first.fence));
+        leases
+            .renew("workspace:s", "owner", &first.token, 60_000)
+            .unwrap();
+        leases.acknowledge_changes(&captured);
+        let (_, newer) = leases.pending_state();
+        assert_eq!(newer.len(), 1);
+        assert!(newer[0].epoch > captured[0].epoch);
+        assert!(
+            leases
+                .renew("workspace:s", "wrong", &first.token, 60_000)
+                .is_err()
+        );
+        assert_eq!(leases.pending_state().1[0].epoch, newer[0].epoch);
+        leases
+            .release("workspace:s", "owner", &first.token)
+            .unwrap();
+        leases.acknowledge_changes(&newer);
+        let (active, removed) = leases.pending_state();
+        assert!(active.is_empty());
+        assert_eq!(removed.len(), 1);
+        assert!(removed[0].lease.is_none());
+        assert_eq!(removed[0].fence, Some(first.fence));
+        leases.acknowledge_changes(&removed);
+        assert!(leases.pending_state().1.is_empty());
+    }
+
+    #[cfg(feature = "tracked-state")]
+    #[test]
+    fn restored_leases_start_clean_and_expiry_is_tracked() {
+        let mut source = LeaseTable::default();
+        source
+            .acquire(LeaseKind::Driver, "workspace:s", "owner", 0)
+            .unwrap();
+        let mut restored = LeaseTable::from_snapshot(source.snapshot(), source.fence_snapshot());
+        assert!(restored.pending_state().1.is_empty());
+        assert_eq!(restored.reap_expired().len(), 1);
+        let (active, changes) = restored.pending_state();
+        assert!(active.is_empty());
+        assert_eq!(changes.len(), 1);
+        assert!(changes[0].lease.is_none());
+        assert_eq!(changes[0].fence, Some(1));
+    }
 
     #[test]
     fn conflict_handoff_and_stale_writer_rejection() {

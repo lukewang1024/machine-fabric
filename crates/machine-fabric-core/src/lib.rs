@@ -2,8 +2,12 @@ mod lease;
 mod store;
 mod task;
 
+#[cfg(feature = "tracked-state")]
+pub use lease::PendingLeaseChange;
 pub use lease::{LeaseError, LeaseTable};
 pub use store::{FabricState, JsonStore, StoreError, atomic_replace};
+#[cfg(feature = "tracked-state")]
+pub use task::PendingTaskChange;
 pub use task::{TaskError, TaskTable};
 
 use sha2::{Digest, Sha256};

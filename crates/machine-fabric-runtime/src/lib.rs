@@ -12,6 +12,8 @@ mod desktop_worker;
 mod executor;
 mod filesystem_capacity;
 mod generation;
+#[cfg(feature = "sqlite-local")]
+mod local_sqlite;
 #[cfg(target_os = "macos")]
 mod macos;
 mod path_policy;

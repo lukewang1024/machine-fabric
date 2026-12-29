@@ -163,6 +163,8 @@ fn transfer_error(mut error: RpcError, stage: &str, offset: u64, chunks: u64) ->
 }
 
 pub struct Controller {
+    #[cfg(feature = "sqlite-local")]
+    local: Option<Mutex<crate::local_sqlite::LocalDb>>,
     id: String,
     store: JsonStore,
     state: Mutex<FabricState>,
@@ -234,6 +236,8 @@ impl Controller {
         // does not retain a second in-memory copy.
         state.tasks.clear();
         Ok(Self {
+            #[cfg(feature = "sqlite-local")]
+            local: None,
             id,
             leases: Mutex::new(leases),
             tasks: Mutex::new(tasks),
@@ -242,6 +246,39 @@ impl Controller {
             state: Mutex::new(state),
             store,
         })
+    }
+
+    #[cfg(feature = "sqlite-local")]
+    pub fn open_local(path: &std::path::Path, id: String) -> anyhow::Result<Self> {
+        anyhow::ensure!(path.extension().is_some_and(|v| v == "sqlite") && !id.is_empty());
+        let (db, mut state) = crate::local_sqlite::LocalDb::open(path)?;
+        anyhow::ensure!(
+            state.controller_id.as_ref() == Some(&id),
+            "controller identity mismatch"
+        );
+        let mut leases = LeaseTable::from_snapshot(
+            std::mem::take(&mut state.leases),
+            std::mem::take(&mut state.lease_fences),
+        );
+        let mut tasks = TaskTable::from_tasks(std::mem::take(&mut state.tasks));
+        let expired = leases.reap_expired();
+        let recovered = tasks.recover_orphans();
+        let controller = Self {
+            local: Some(Mutex::new(db)),
+            id,
+            store: JsonStore::new(path),
+            state: Mutex::new(state),
+            leases: Mutex::new(leases),
+            tasks: Mutex::new(tasks),
+            session_gates: Mutex::new(HashMap::new()),
+            persist_lock: Mutex::new(()),
+        };
+        if !expired.is_empty() || !recovered.is_empty() {
+            controller
+                .persist()
+                .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+        }
+        Ok(controller)
     }
 
     pub fn handle(&self, request: Request) -> Response {
@@ -674,12 +711,42 @@ impl Controller {
                         ));
                     }
                 }
+                #[cfg(feature = "sqlite-local")]
+                let local = self.local.is_some();
+                #[cfg(not(feature = "sqlite-local"))]
+                let local = false;
+                #[cfg(feature = "sqlite-local")]
+                if self.local.is_some() {
+                    let tasks = optional_array::<Task>(&params, "tasks")?;
+                    if tasks.iter().any(|t| {
+                        t.workspace_session_id != session.metadata.id
+                            || t.input_ref.is_some()
+                            || t.output_ref.is_some()
+                    }) {
+                        return Err(RpcError::new(
+                            "TASK_IMPORT_FAILED",
+                            "require session-scoped inline tasks",
+                        ));
+                    }
+                    optional_array::<Artifact>(&params, "artifacts")?;
+                    optional_array::<Generation>(&params, "generations")?;
+                    optional_array::<ActivationTransaction>(&params, "transactions")?;
+                    optional_array::<AgentInstance>(&params, "agents")?;
+                    optional_array::<Handoff>(&params, "handoffs")?;
+                    self.tasks
+                        .lock()
+                        .expect("task lock")
+                        .merge_imported(tasks)
+                        .map_err(|e| RpcError::new("TASK_IMPORT_FAILED", e))?;
+                }
                 upsert_by(&mut state.sessions, session.clone(), |existing| {
                     existing.metadata.id == session.metadata.id
                 });
-                for task in optional_array::<Task>(&params, "tasks")? {
-                    let id = task.id.clone();
-                    upsert_by(&mut state.tasks, task, |existing| existing.id == id);
+                if !local {
+                    for task in optional_array::<Task>(&params, "tasks")? {
+                        let id = task.id.clone();
+                        upsert_by(&mut state.tasks, task, |existing| existing.id == id);
+                    }
                 }
                 for artifact in optional_array::<Artifact>(&params, "artifacts")? {
                     let digest = artifact.digest.clone();
@@ -708,8 +775,10 @@ impl Controller {
                     let id = handoff.id.clone();
                     upsert_by(&mut state.handoffs, handoff, |existing| existing.id == id);
                 }
-                *self.tasks.lock().expect("task lock") =
-                    TaskTable::from_tasks(std::mem::take(&mut state.tasks));
+                if !local {
+                    *self.tasks.lock().expect("task lock") =
+                        TaskTable::from_tasks(std::mem::take(&mut state.tasks));
+                }
                 drop(state);
                 self.persist()?;
                 Ok(serde_json::to_value(session).expect("session serializes"))
@@ -801,7 +870,7 @@ impl Controller {
                     pending_controller_id: None,
                 });
                 session.metadata.updated_at = now_ms();
-                let bundle = self.session_bundle(&session);
+                let bundle = self.session_bundle(&session)?;
                 let response = call_executor(
                     &target.endpoint,
                     &traced_request("session.accept-handoff", bundle),
@@ -2571,13 +2640,30 @@ impl Controller {
         session_id
     }
 
-    fn session_bundle(&self, session: &WorkspaceSession) -> Value {
+    fn session_bundle(&self, session: &WorkspaceSession) -> Result<Value, RpcError> {
         let session_id = &session.metadata.id;
         let state = self.state.lock().expect("state lock");
-        json!({
+        let tasks = self
+            .tasks
+            .lock()
+            .expect("task lock")
+            .snapshot()
+            .into_iter()
+            .filter(|task| &task.workspace_session_id == session_id)
+            .collect::<Vec<_>>();
+        #[cfg(feature = "sqlite-local")]
+        let mut tasks = tasks;
+        #[cfg(feature = "sqlite-local")]
+        if self.local.is_some() {
+            for task in &mut tasks {
+                *task = task_with_payload(&self.store, task)?;
+                task.input_ref = None;
+                task.output_ref = None;
+            }
+        }
+        Ok(json!({
             "session": session,
-            "tasks": self.tasks.lock().expect("task lock").snapshot().into_iter()
-                .filter(|task| &task.workspace_session_id == session_id).collect::<Vec<_>>(),
+            "tasks": tasks,
             "artifacts": state.artifacts.iter()
                 .filter(|artifact| &artifact.provenance.workspace_session_id == session_id).cloned().collect::<Vec<_>>(),
             "generations": state.generations.iter()
@@ -2588,14 +2674,41 @@ impl Controller {
                 .filter(|agent| &agent.workspace_session_id == session_id).cloned().collect::<Vec<_>>(),
             "handoffs": state.handoffs.iter()
                 .filter(|handoff| &handoff.workspace_session_id == session_id).cloned().collect::<Vec<_>>(),
-        })
+        }))
     }
 
     fn persist(&self) -> Result<(), RpcError> {
         let _commit_guard = self.persist_lock.lock().map_err(|error| {
             RpcError::new("STATE_COMMIT_FAILED", format!("persist lock: {error}"))
         })?;
+        #[cfg(feature = "sqlite-local")]
+        if let Some(db) = &self.local {
+            let mut state = self.state.lock().expect("state lock").clone();
+            let (active, leases) = self.leases.lock().expect("lease lock").pending_state();
+            state.leases = active;
+            let tasks = self.tasks.lock().expect("task lock").pending_changes();
+            if let Err(error) = db.lock().expect("local db").commit(state, &tasks, &leases) {
+                // Never allow another request to persist an unacknowledged mutation.
+                // The service manager reopens the last durable transaction.
+                eprintln!("controller SQLite commit failed: {error}");
+                std::process::exit(1);
+            }
+            self.tasks
+                .lock()
+                .expect("task lock")
+                .acknowledge_changes(&tasks);
+            self.leases
+                .lock()
+                .expect("lease lock")
+                .acknowledge_changes(&leases);
+            return Ok(());
+        }
         let mut state = self.state.lock().expect("state lock").clone();
+        #[cfg(feature = "sqlite-local")]
+        {
+            self.tasks.lock().expect("task lock").clear_journal();
+            self.leases.lock().expect("lease lock").clear_journal();
+        }
         let leases = self.leases.lock().expect("lease lock");
         state.leases = leases.snapshot();
         state.lease_fences = leases.fence_snapshot();
@@ -2806,6 +2919,11 @@ fn read_task_payload(store: &JsonStore, reference: &TaskPayloadRef) -> Result<Va
             reference,
             "locator is not the canonical digest path",
         ));
+    }
+    #[cfg(feature = "sqlite-local")]
+    if store.path().extension().is_some_and(|ext| ext == "sqlite") {
+        return crate::local_sqlite::payload(store.path(), reference)
+            .map_err(|e| payload_error(reference, e.to_string()));
     }
     let path = store
         .path()
