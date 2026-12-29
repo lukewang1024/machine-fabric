@@ -23,6 +23,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.2
       - run: cargo fmt --check
       - run: cargo test --workspace
+      - if: runner.os == 'Linux'
+        run: cargo test --locked --workspace --features sqlite-local
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - if: runner.os != 'Windows'
         run: |

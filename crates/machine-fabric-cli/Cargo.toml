@@ -13,6 +13,9 @@ path = "src/main.rs"
 name = "machine-fabric-macos-agent"
 path = "src/bin/machine-fabric-macos-agent.rs"
 
+[features]
+sqlite-local = ["machine-fabric-runtime/sqlite-local"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true

@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+tracked-state = []
+
 [dependencies]
 hex.workspace = true
 serde.workspace = true
@@ -12,6 +15,9 @@ sha2.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 machine-fabric-schema = { path = "../machine-fabric-schema" }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

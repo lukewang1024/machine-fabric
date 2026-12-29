@@ -92,6 +92,9 @@ jobs:
             echo "tag version ${tag#v} does not match workspace $workspace_version" >&2
             exit 2
           }
+      - name: Install musl compiler for bundled SQLite
+        if: endsWith(matrix.target, '-linux-musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build release binaries
         shell: bash
         run: |
@@ -100,6 +103,9 @@ jobs:
           fi
           if [[ '${{ matrix.target }}' == *-linux-android ]]; then
             cargo build --release --locked --target '${{ matrix.target }}' --bin machine-fabric
+          elif [[ '${{ matrix.target }}' == *-linux-musl ]]; then
+            CC=musl-gcc cargo build --release --locked --target '${{ matrix.target }}' --features sqlite-local --bins
+            "target/${{ matrix.target }}/release/machine-fabric" controller serve-sqlite --help
           else
             cargo build --release --locked --target '${{ matrix.target }}' --bins
           fi
